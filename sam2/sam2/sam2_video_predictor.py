@@ -106,6 +106,8 @@ class SAM2VideoPredictor(SAM2Base):
         # metadata for each tracking frame (e.g. which direction it's tracked)
         inference_state["tracking_has_started"] = False
         inference_state["frames_already_tracked"] = {}
+        # Each video starts with a fresh Kalman filter state (SAMURAI mode)
+        self._reset_kf_state()
         # Warm up the visual backbone and cache the image feature on frame 0
         self._get_image_feature(inference_state, frame_idx=0, batch_size=1)
         return inference_state
@@ -295,6 +297,7 @@ class SAM2VideoPredictor(SAM2Base):
             # them into memory.
             run_mem_encoder=False,
             prev_sam_mask_logits=prev_sam_mask_logits,
+            kf_obj_inds=[obj_idx],
         )
         # Add the output to the output dict (to be used as future memory)
         obj_temp_output_dict[storage_key][frame_idx] = current_out
@@ -383,6 +386,7 @@ class SAM2VideoPredictor(SAM2Base):
             # allows us to enforce non-overlapping constraints on all objects before encoding
             # them into memory.
             run_mem_encoder=False,
+            kf_obj_inds=[obj_idx],
         )
         # Add the output to the output dict (to be used as future memory)
         obj_temp_output_dict[storage_key][frame_idx] = current_out
@@ -480,6 +484,19 @@ class SAM2VideoPredictor(SAM2Base):
                 dtype=torch.float32,
                 device=inference_state["device"],
             ),
+            # SAMURAI memory-bank scores (per object). Defaults: an object with no
+            # output on this frame fails the IoU check (0.0), while a missing kf_score
+            # is neutral (1.0, same as `kf_score is None` passing the check).
+            "best_iou_score": torch.zeros(
+                batch_size,
+                dtype=torch.float32,
+                device=inference_state["device"],
+            ),
+            "kf_score": torch.ones(
+                batch_size,
+                dtype=torch.float32,
+                device=inference_state["device"],
+            ),
         }
         empty_mask_ptr = None
         for obj_idx in range(batch_size):
@@ -527,6 +544,14 @@ class SAM2VideoPredictor(SAM2Base):
             consolidated_out["object_score_logits"][obj_idx : obj_idx + 1] = out[
                 "object_score_logits"
             ]
+            if out.get("best_iou_score") is not None:
+                consolidated_out["best_iou_score"][obj_idx : obj_idx + 1] = (
+                    out["best_iou_score"].reshape(-1)[:1]
+                )
+            if out.get("kf_score") is not None:
+                consolidated_out["kf_score"][obj_idx : obj_idx + 1] = (
+                    out["kf_score"].reshape(-1)[:1]
+                )
 
         # Optionally, apply non-overlapping constraints on the consolidated scores
         # and rerun the memory encoder
@@ -728,6 +753,7 @@ class SAM2VideoPredictor(SAM2Base):
                     mask_inputs=None,
                     reverse=reverse,
                     run_mem_encoder=True,
+                    kf_obj_inds=list(range(batch_size)),
                 )
                 output_dict[storage_key][frame_idx] = current_out
             # Create slices of per-object outputs for subsequent interaction with each
@@ -767,6 +793,12 @@ class SAM2VideoPredictor(SAM2Base):
                 "obj_ptr": current_out["obj_ptr"][obj_slice],
                 "object_score_logits": current_out["object_score_logits"][obj_slice],
             }
+            if current_out.get("best_iou_score") is not None:
+                obj_out["best_iou_score"] = current_out["best_iou_score"][obj_slice]
+            if current_out.get("kf_score") is not None:
+                obj_out["kf_score"] = current_out["kf_score"][obj_slice]
+            else:
+                obj_out["kf_score"] = None
             if maskmem_features is not None:
                 obj_out["maskmem_features"] = maskmem_features[obj_slice]
             if maskmem_pos_enc is not None:
@@ -875,6 +907,7 @@ class SAM2VideoPredictor(SAM2Base):
         inference_state["consolidated_frame_inds"]["non_cond_frame_outputs"].clear()
         inference_state["tracking_has_started"] = False
         inference_state["frames_already_tracked"].clear()
+        self._reset_kf_state()
 
     def _get_image_feature(self, inference_state, frame_idx, batch_size):
         """Compute the image features on a given frame."""
@@ -921,6 +954,7 @@ class SAM2VideoPredictor(SAM2Base):
         reverse,
         run_mem_encoder,
         prev_sam_mask_logits=None,
+        kf_obj_inds=None,
     ):
         """Run tracking on a single frame based on current inputs and previous memory."""
         # Retrieve correct image features
@@ -947,6 +981,7 @@ class SAM2VideoPredictor(SAM2Base):
             track_in_reverse=reverse,
             run_mem_encoder=run_mem_encoder,
             prev_sam_mask_logits=prev_sam_mask_logits,
+            kf_obj_inds=kf_obj_inds,
         )
 
         # optionally offload the output to CPU memory to save GPU space
@@ -1110,6 +1145,7 @@ class SAM2VideoPredictor(SAM2Base):
         _map_keys(inference_state["mask_inputs_per_obj"])
         _map_keys(inference_state["output_dict_per_obj"])
         _map_keys(inference_state["temp_output_dict_per_obj"])
+        self._remap_kf_state(old_idx_to_new_idx)
 
         # Step 3: For packed tensor storage, we index the remaining ids and rebuild the per-object slices.
         def _slice_state(output_dict, storage_key):
@@ -1125,6 +1161,10 @@ class SAM2VideoPredictor(SAM2Base):
                 out["object_score_logits"] = out["object_score_logits"][
                     remain_old_obj_inds
                 ]
+                if out.get("best_iou_score") is not None:
+                    out["best_iou_score"] = out["best_iou_score"][remain_old_obj_inds]
+                if out.get("kf_score") is not None:
+                    out["kf_score"] = out["kf_score"][remain_old_obj_inds]
                 # also update the per-object slices
                 self._add_output_per_object(
                     inference_state, frame_idx, out, storage_key
