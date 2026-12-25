@@ -198,11 +198,11 @@ class SAM2Base(torch.nn.Module):
         # Whether to use SAMURAI or original SAM 2
         self.samurai_mode = samurai_mode
 
-        # Init Kalman Filter
+        # Init Kalman Filter (one state per object slot; reset per video in the predictor)
         self.kf = KalmanFilter()
         self.kf_mean = None
         self.kf_covariance = None
-        self.stable_frames = 0
+        self.stable_frames = None
 
         # Debug purpose
         self.history = {} # debug
@@ -241,6 +241,148 @@ class SAM2Base(torch.nn.Module):
             "Please use the corresponding methods in SAM2VideoPredictor for inference or SAM2Train for training/fine-tuning"
             "See notebooks/video_predictor_example.ipynb for an inference example."
         )
+
+    def _reset_kf_state(self):
+        """Reset the per-object Kalman filter state (e.g. when starting a new video)."""
+        self.kf_mean = None
+        self.kf_covariance = None
+        self.stable_frames = None
+        self.history = {}
+        self.frame_cnt = 0
+
+    def _ensure_kf_state(self, obj_idx):
+        """Make sure the per-object Kalman filter lists cover `obj_idx`."""
+        if self.kf_mean is None:
+            self.kf_mean = []
+            self.kf_covariance = []
+            self.stable_frames = []
+        while len(self.kf_mean) <= obj_idx:
+            self.kf_mean.append(None)
+            self.kf_covariance.append(None)
+            self.stable_frames.append(0)
+
+    def _mask_to_bbox(self, mask):
+        """Bounding box [x1, y1, x2, y2] of the positive pixels of a [H, W] mask."""
+        non_zero_indices = torch.argwhere(mask > 0.0)
+        if len(non_zero_indices) == 0:
+            return [0, 0, 0, 0]
+        y_min, x_min = non_zero_indices.min(dim=0).values
+        y_max, x_max = non_zero_indices.max(dim=0).values
+        return [x_min.item(), y_min.item(), x_max.item(), y_max.item()]
+
+    def _is_valid_memory_frame(self, best_iou_score, obj_score_logits, kf_score):
+        """Whether a frame passes the SAMURAI memory-bank score thresholds.
+
+        Scores are [B] tensors (one entry per object); a frame is kept only if every
+        object passes. For a single object this is the same check as before.
+        """
+        valid = torch.as_tensor(best_iou_score).reshape(-1) > self.memory_bank_iou_threshold
+        valid = valid & (
+            torch.as_tensor(obj_score_logits).reshape(-1)
+            > self.memory_bank_obj_score_threshold
+        )
+        if kf_score is not None:
+            valid = valid & (
+                torch.as_tensor(kf_score).reshape(-1)
+                > self.memory_bank_kf_score_threshold
+            )
+        return bool(valid.all().item())
+
+    def _remap_kf_state(self, old_idx_to_new_idx):
+        """Drop removed object slots and shift the remaining Kalman filter states."""
+        if self.kf_mean is None:
+            return
+        kept = sorted(old_idx_to_new_idx, key=lambda old_idx: old_idx_to_new_idx[old_idx])
+
+        def pick(states, default):
+            return [states[i] if i < len(states) else default for i in kept]
+
+        self.kf_mean = pick(self.kf_mean, None)
+        self.kf_covariance = pick(self.kf_covariance, None)
+        self.stable_frames = pick(self.stable_frames, 0)
+
+    def _select_samurai_masks(self, ious, high_res_multimasks, kf_obj_inds):
+        """Run the SAMURAI Kalman-filter mask selection for each object in the batch.
+
+        Batch row `b` belongs to the object slot `kf_obj_inds[b]` and uses that
+        object's own Kalman filter state, so the selection for one object does not
+        depend on the other objects in the batch.
+
+        Args:
+            ious: [B, M] predicted mask IoUs.
+            high_res_multimasks: [B, M, H, W] high-res mask logits.
+            kf_obj_inds: length-B list of per-object Kalman filter state indices.
+
+        Returns:
+            best_iou_inds: [B] index of the mask selected for each object.
+            kf_ious: [B] motion score of the selected mask for each object, or
+                None if no object has reached the motion-weighted stage yet.
+        """
+        B, M = ious.shape
+        device = ious.device
+        self._ensure_kf_state(max(kf_obj_inds))
+        best_iou_inds = torch.zeros(B, dtype=torch.long, device=device)
+        kf_ious = None
+
+        for b in range(B):
+            obj_idx = kf_obj_inds[b]
+            kf_mean = self.kf_mean[obj_idx]
+            kf_covariance = self.kf_covariance[obj_idx]
+            stable_frames = self.stable_frames[obj_idx]
+            obj_ious = ious[b]
+
+            if (kf_mean is None and kf_covariance is None) or stable_frames == 0:
+                best_iou_inds[b] = torch.argmax(obj_ious)
+                high_res_bbox = self._mask_to_bbox(
+                    high_res_multimasks[b, best_iou_inds[b]]
+                )
+                kf_mean, kf_covariance = self.kf.initiate(
+                    self.kf.xyxy_to_xyah(high_res_bbox)
+                )
+                stable_frames += 1
+            elif stable_frames < self.stable_frames_threshold:
+                kf_mean, kf_covariance = self.kf.predict(kf_mean, kf_covariance)
+                best_iou_inds[b] = torch.argmax(obj_ious)
+                high_res_bbox = self._mask_to_bbox(
+                    high_res_multimasks[b, best_iou_inds[b]]
+                )
+                if obj_ious[best_iou_inds[b]] > self.stable_ious_threshold:
+                    kf_mean, kf_covariance = self.kf.update(
+                        kf_mean, kf_covariance, self.kf.xyxy_to_xyah(high_res_bbox)
+                    )
+                    stable_frames += 1
+                else:
+                    stable_frames = 0
+            else:
+                kf_mean, kf_covariance = self.kf.predict(kf_mean, kf_covariance)
+                multibboxes = [
+                    self._mask_to_bbox(high_res_multimasks[b, i]) for i in range(M)
+                ]
+                kf_row = torch.tensor(
+                    self.kf.compute_iou(kf_mean[:4], multibboxes), device=device
+                )
+                weighted_ious = (
+                    self.kf_score_weight * kf_row
+                    + (1 - self.kf_score_weight) * obj_ious
+                )
+                best = torch.argmax(weighted_ious)
+                best_iou_inds[b] = best
+                if kf_ious is None:
+                    kf_ious = torch.ones(B, device=device)
+                kf_ious[b] = kf_row[best]
+                if obj_ious[best] < self.stable_ious_threshold:
+                    stable_frames = 0
+                else:
+                    kf_mean, kf_covariance = self.kf.update(
+                        kf_mean, kf_covariance, self.kf.xyxy_to_xyah(multibboxes[best])
+                    )
+
+            self.kf_mean[obj_idx] = kf_mean
+            self.kf_covariance[obj_idx] = kf_covariance
+            self.stable_frames[obj_idx] = stable_frames
+
+        self.frame_cnt += 1
+        return best_iou_inds, kf_ious
 
     def _build_sam_heads(self):
         """Build SAM-style prompt encoder and mask decoder."""
@@ -299,6 +441,7 @@ class SAM2Base(torch.nn.Module):
         mask_inputs=None,
         high_res_features=None,
         multimask_output=False,
+        kf_obj_inds=None,
     ):
         """
         Forward SAM prompt encoders and mask heads.
@@ -417,96 +560,32 @@ class SAM2Base(torch.nn.Module):
 
         sam_output_token = sam_output_tokens[:, 0]
         kf_ious = None
+        batch_inds = torch.arange(B, device=device)
         if multimask_output and self.samurai_mode:
-            if self.kf_mean is None and self.kf_covariance is None or self.stable_frames == 0:
+            if kf_obj_inds is None:
+                # No Kalman filter state to update (e.g. training / utility calls):
+                # fall back to the highest-IoU mask.
                 best_iou_inds = torch.argmax(ious, dim=-1)
-                batch_inds = torch.arange(B, device=device)
-                low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-                high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-                non_zero_indices = torch.argwhere(high_res_masks[0][0] > 0.0)
-                if len(non_zero_indices) == 0:
-                    high_res_bbox = [0, 0, 0, 0]
-                else:
-                    y_min, x_min = non_zero_indices.min(dim=0).values
-                    y_max, x_max = non_zero_indices.max(dim=0).values
-                    high_res_bbox = [x_min.item(), y_min.item(), x_max.item(), y_max.item()]
-                self.kf_mean, self.kf_covariance = self.kf.initiate(self.kf.xyxy_to_xyah(high_res_bbox))
-                if sam_output_tokens.size(1) > 1:
-                    sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
-                self.frame_cnt += 1
-                self.stable_frames += 1
-            elif self.stable_frames < self.stable_frames_threshold:
-                self.kf_mean, self.kf_covariance = self.kf.predict(self.kf_mean, self.kf_covariance)
-                best_iou_inds = torch.argmax(ious, dim=-1)
-                batch_inds = torch.arange(B, device=device)
-                low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-                high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-                non_zero_indices = torch.argwhere(high_res_masks[0][0] > 0.0)
-                if len(non_zero_indices) == 0:
-                    high_res_bbox = [0, 0, 0, 0]
-                else:
-                    y_min, x_min = non_zero_indices.min(dim=0).values
-                    y_max, x_max = non_zero_indices.max(dim=0).values
-                    high_res_bbox = [x_min.item(), y_min.item(), x_max.item(), y_max.item()]
-                if ious[0][best_iou_inds] > self.stable_ious_threshold:
-                    self.kf_mean, self.kf_covariance = self.kf.update(self.kf_mean, self.kf_covariance, self.kf.xyxy_to_xyah(high_res_bbox))
-                    self.stable_frames += 1
-                else:
-                    self.stable_frames = 0
-                if sam_output_tokens.size(1) > 1:
-                    sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
-                self.frame_cnt += 1
             else:
-                self.kf_mean, self.kf_covariance = self.kf.predict(self.kf_mean, self.kf_covariance)
-                high_res_multibboxes = []
-                batch_inds = torch.arange(B, device=device)
-                for i in range(ious.shape[1]):
-                    non_zero_indices = torch.argwhere(high_res_multimasks[batch_inds, i].unsqueeze(1)[0][0] > 0.0)
-                    if len(non_zero_indices) == 0:
-                        high_res_multibboxes.append([0, 0, 0, 0])
-                    else:
-                        y_min, x_min = non_zero_indices.min(dim=0).values
-                        y_max, x_max = non_zero_indices.max(dim=0).values
-                        high_res_multibboxes.append([x_min.item(), y_min.item(), x_max.item(), y_max.item()])
-                # compute the IoU between the predicted bbox and the high_res_multibboxes
-                kf_ious = torch.tensor(self.kf.compute_iou(self.kf_mean[:4], high_res_multibboxes), device=device)
-                # weighted iou
-                weighted_ious = self.kf_score_weight * kf_ious + (1 - self.kf_score_weight) * ious
-                best_iou_inds = torch.argmax(weighted_ious, dim=-1)
-                batch_inds = torch.arange(B, device=device)
-                low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-                high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
-                if sam_output_tokens.size(1) > 1:
-                    sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
-
-                if False:
-                    # make all these on cpu                        
-                    self.history[self.frame_cnt] = {
-                        "kf_predicted_bbox": self.kf.xyah_to_xyxy(self.kf_mean[:4]),
-                        # "multi_masks": high_res_multimasks.cpu(),
-                        "ious": ious.cpu(),
-                        "multi_bboxes": high_res_multibboxes,
-                        "kf_ious": kf_ious,
-                        "weighted_ious": weighted_ious.cpu(),
-                        "final_selection": best_iou_inds.cpu(),
-                    }
-                self.frame_cnt += 1
-
-                if ious[0][best_iou_inds] < self.stable_ious_threshold:
-                    self.stable_frames = 0
-                else:
-                    self.kf_mean, self.kf_covariance = self.kf.update(self.kf_mean, self.kf_covariance, self.kf.xyxy_to_xyah(high_res_multibboxes[best_iou_inds]))
-        elif multimask_output and not self.samurai_mode:
-            # take the best mask prediction (with the highest IoU estimation)
-            best_iou_inds = torch.argmax(ious, dim=-1)
-            batch_inds = torch.arange(B, device=device)
+                best_iou_inds, kf_ious = self._select_samurai_masks(
+                    ious, high_res_multimasks, kf_obj_inds
+                )
             low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
             high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
             if sam_output_tokens.size(1) > 1:
                 sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
+            best_iou_score = ious[batch_inds, best_iou_inds]
+        elif multimask_output and not self.samurai_mode:
+            # take the best mask prediction (with the highest IoU estimation)
+            best_iou_inds = torch.argmax(ious, dim=-1)
+            low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+            high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+            if sam_output_tokens.size(1) > 1:
+                sam_output_token = sam_output_tokens[batch_inds, best_iou_inds]
+            best_iou_score = ious[batch_inds, best_iou_inds]
         else:
-            best_iou_inds = 0
             low_res_masks, high_res_masks = low_res_multimasks, high_res_multimasks
+            best_iou_score = ious[:, 0]
 
         # Extract object pointer from the SAM output token (with occlusion handling)
         obj_ptr = self.obj_ptr_proj(sam_output_token)
@@ -529,8 +608,8 @@ class SAM2Base(torch.nn.Module):
             high_res_masks,
             obj_ptr,
             object_score_logits,
-            ious[0][best_iou_inds],
-            kf_ious[best_iou_inds] if kf_ious is not None else None,
+            best_iou_score,
+            kf_ious,
         )
 
     def _use_mask_as_output(self, backbone_features, high_res_features, mask_inputs):
@@ -575,6 +654,7 @@ class SAM2Base(torch.nn.Module):
                 obj_ptr = lambda_is_obj_appearing * obj_ptr
             obj_ptr = obj_ptr + (1 - lambda_is_obj_appearing) * self.no_obj_ptr
 
+        batch_scores = mask_inputs.new_ones(mask_inputs.size(0)).float()
         return (
             low_res_masks,
             high_res_masks,
@@ -583,8 +663,8 @@ class SAM2Base(torch.nn.Module):
             high_res_masks,
             obj_ptr,
             object_score_logits,
-            1,
-            1
+            batch_scores,
+            batch_scores,
         )
 
     def forward_image(self, img_batch: torch.Tensor):
@@ -664,14 +744,15 @@ class SAM2Base(torch.nn.Module):
                 valid_indices = [] 
                 if frame_idx > 1:  # Ensure we have previous frames to evaluate
                     for i in range(frame_idx - 1, 1, -1):  # Iterate backwards through previous frames
-                        iou_score = output_dict["non_cond_frame_outputs"][i]["best_iou_score"]  # Get mask affinity score
-                        obj_score = output_dict["non_cond_frame_outputs"][i]["object_score_logits"]  # Get object score
-                        kf_score = output_dict["non_cond_frame_outputs"][i]["kf_score"] if "kf_score" in output_dict["non_cond_frame_outputs"][i] else None  # Get motion score if available
+                        prev_out = output_dict["non_cond_frame_outputs"].get(i, None)
+                        if prev_out is None:
+                            continue  # this frame has no predicted output (e.g. tracking did not start at frame 0)
+                        iou_score = prev_out["best_iou_score"]  # Get mask affinity score
+                        obj_score = prev_out["object_score_logits"]  # Get object score
+                        kf_score = prev_out.get("kf_score", None)  # Get motion score if available
                         # Check if the scores meet the criteria for being a valid index
-                        if iou_score.item() > self.memory_bank_iou_threshold and \
-                           obj_score.item() > self.memory_bank_obj_score_threshold and \
-                           (kf_score is None or kf_score.item() > self.memory_bank_kf_score_threshold):
-                            valid_indices.insert(0, i)  
+                        if self._is_valid_memory_frame(iou_score, obj_score, kf_score):
+                            valid_indices.insert(0, i)
                         # Check the number of valid indices
                         if len(valid_indices) >= self.max_obj_ptrs_in_encoder - 1:  
                             break
@@ -886,6 +967,7 @@ class SAM2Base(torch.nn.Module):
         num_frames,
         track_in_reverse,
         prev_sam_mask_logits,
+        kf_obj_inds=None,
     ):
         current_out = {"point_inputs": point_inputs, "mask_inputs": mask_inputs}
         # High-resolution feature maps for the SAM head, reshape (HW)BC => BCHW
@@ -930,6 +1012,7 @@ class SAM2Base(torch.nn.Module):
                 mask_inputs=mask_inputs,
                 high_res_features=high_res_features,
                 multimask_output=multimask_output,
+                kf_obj_inds=kf_obj_inds,
             )
 
         return current_out, sam_outputs, high_res_features, pix_feat
@@ -979,6 +1062,8 @@ class SAM2Base(torch.nn.Module):
         run_mem_encoder=True,
         # The previously predicted SAM mask logits (which can be fed together with new clicks in demo).
         prev_sam_mask_logits=None,
+        # Kalman filter state slot of each batch row (only used in samurai_mode).
+        kf_obj_inds=None,
     ):
         current_out, sam_outputs, _, _ = self._track_step(
             frame_idx,
@@ -992,6 +1077,7 @@ class SAM2Base(torch.nn.Module):
             num_frames,
             track_in_reverse,
             prev_sam_mask_logits,
+            kf_obj_inds=kf_obj_inds,
         )
 
         (
