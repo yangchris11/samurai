@@ -132,23 +132,21 @@ def test_batch_row_uses_its_object_slot():
 
 def test_memory_bank_filter_accepts_single_and_batched_scores():
     model = _DummySamurai()
-    # single object: same result as the scalar comparison
     assert model._is_valid_memory_frame(
         torch.tensor([0.9]), torch.tensor([[1.0]]), None
-    )
-    assert not model._is_valid_memory_frame(
+    ).tolist() == [True]
+    assert model._is_valid_memory_frame(
         torch.tensor([0.4]), torch.tensor([[1.0]]), torch.tensor([0.9])
-    )
-    # batched: frame is kept only if every object passes
+    ).tolist() == [False]
     assert model._is_valid_memory_frame(
         torch.tensor([0.9, 0.8]), torch.tensor([[1.0], [2.0]]), torch.tensor([0.5, 0.5])
-    )
-    assert not model._is_valid_memory_frame(
+    ).tolist() == [True, True]
+    assert model._is_valid_memory_frame(
         torch.tensor([0.9, 0.4]), torch.tensor([[1.0], [2.0]]), torch.tensor([0.5, 0.5])
-    )
-    assert not model._is_valid_memory_frame(
+    ).tolist() == [True, False]
+    assert model._is_valid_memory_frame(
         torch.tensor([0.9, 0.8]), torch.tensor([[-1.0], [2.0]]), None
-    )
+    ).tolist() == [False, True]
 
 
 def test_reset_and_remap_kf_state():
@@ -238,3 +236,305 @@ def test_single_object_matches_reference_over_six_frames():
         assert np.array_equal(model.kf_mean[0], model._ref_mean), t
         assert np.array_equal(model.kf_covariance[0], model._ref_cov), t
     assert model.frame_cnt == len(ious_seq)
+class _RecordingMemoryAttention(torch.nn.Module):
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.calls = []
+
+    def forward(self, curr, curr_pos, memory, memory_pos, num_obj_ptr_tokens=0):
+        self.calls.append((memory.clone(), memory_pos.clone(), num_obj_ptr_tokens))
+        # Return a deterministic summary of memory per batch element: [HW, B, C]
+        curr_t = curr[0] if isinstance(curr, list) else curr
+        mem_mean = memory.mean(dim=0, keepdim=True)  # [1, B, mem_dim]
+        pad = torch.zeros(
+            curr_t.size(0),
+            curr_t.size(1),
+            curr_t.size(2) - mem_mean.size(2),
+            device=curr_t.device,
+            dtype=curr_t.dtype,
+        )
+        return torch.cat([mem_mean.expand(curr_t.size(0), -1, -1), pad], dim=-1)
+
+
+def _make_memory_dummy(num_maskmem=5, max_obj_ptrs=8, hidden_dim=8, mem_dim=4):
+    model = _DummySamurai()
+    model.hidden_dim = hidden_dim
+    model.mem_dim = mem_dim
+    model.num_maskmem = num_maskmem
+    model.max_cond_frames_in_attn = -1
+    model.max_obj_ptrs_in_encoder = max_obj_ptrs
+    model.memory_temporal_stride_for_eval = 1
+    model.use_obj_ptrs_in_encoder = False
+    model.directly_add_no_mem_embed = True
+    model.maskmem_tpos_enc = torch.zeros(num_maskmem, 1, 1, mem_dim)
+    model.memory_attention = _RecordingMemoryAttention(hidden_dim)
+    return model
+
+
+def _mem_out(frame_tag, iou_scores, obj_scores, kf_scores=None, mem_dim=4, h=2, w=2):
+    B = len(iou_scores)
+    feats = torch.zeros(B, mem_dim, h, w)
+    for b in range(B):
+        feats[b] = float(frame_tag * 10 + b)
+    pos = [torch.full((B, mem_dim, h, w), float(frame_tag))]
+    return {
+        "maskmem_features": feats,
+        "maskmem_pos_enc": pos,
+        "best_iou_score": torch.tensor(iou_scores, dtype=torch.float32),
+        "object_score_logits": torch.tensor([[s] for s in obj_scores], dtype=torch.float32),
+        "kf_score": None if kf_scores is None else torch.tensor(kf_scores, dtype=torch.float32),
+    }
+
+
+def test_per_object_memory_selection_same_count_different_frames():
+    model = _make_memory_dummy(num_maskmem=4, max_obj_ptrs=8)
+    output_dict = {
+        "cond_frame_outputs": {0: _mem_out(0, [1.0, 1.0], [10.0, 10.0])},
+        "non_cond_frame_outputs": {
+            2: _mem_out(2, [0.9, 0.9], [5.0, 5.0]),
+            3: _mem_out(3, [0.9, 0.9], [5.0, 5.0]),
+            4: _mem_out(4, [0.9, 0.1], [5.0, -5.0]),  # obj 1 occluded on frame 4
+            5: _mem_out(5, [0.9, 0.9], [5.0, 5.0]),
+            6: _mem_out(6, [0.9, 0.9], [5.0, 5.0]),
+        },
+    }
+    curr = [torch.zeros(4, 2, model.hidden_dim)]
+    curr_pos = [torch.zeros(4, 2, model.hidden_dim)]
+    model._prepare_memory_conditioned_features(
+        frame_idx=7,
+        is_init_cond_frame=False,
+        current_vision_feats=curr,
+        current_vision_pos_embeds=curr_pos,
+        feat_sizes=[(2, 2)],
+        output_dict=output_dict,
+        num_frames=10,
+    )
+    # Same number of selected frames (3 each) -> single batched memory_attention call
+    assert len(model.memory_attention.calls) == 1
+    mem, _, _ = model.memory_attention.calls[0]
+    # 1 cond frame + 3 non-cond frames = 4 frames * (2*2) tokens = 16 tokens
+    assert mem.shape == (16, 2, model.mem_dim)
+    # obj 0 selected frames [0, 4, 5, 6]; obj 1 selected frames [0, 3, 5, 6]
+    obj0_tags = [int(mem[k * 4, 0, 0].item()) for k in range(4)]
+    obj1_tags = [int(mem[k * 4, 1, 0].item()) for k in range(4)]
+    assert obj0_tags == [0, 40, 50, 60]
+    assert obj1_tags == [1, 31, 51, 61]
+
+
+def test_per_object_memory_selection_occluded_object_does_not_drop_other_memories():
+    model = _make_memory_dummy(num_maskmem=5, max_obj_ptrs=8)
+    output_dict = {
+        "cond_frame_outputs": {0: _mem_out(0, [1.0, 1.0], [10.0, 10.0])},
+        "non_cond_frame_outputs": {
+            2: _mem_out(2, [0.9, 0.1], [5.0, -5.0]),  # obj 1 occluded
+            3: _mem_out(3, [0.9, 0.1], [5.0, -5.0]),  # obj 1 occluded
+            4: _mem_out(4, [0.9, 0.1], [5.0, -5.0]),  # obj 1 occluded
+            5: _mem_out(5, [0.9, 0.1], [5.0, -5.0]),  # obj 1 occluded (still kept as prev frame)
+        },
+    }
+    curr = [torch.zeros(4, 2, model.hidden_dim)]
+    curr_pos = [torch.zeros(4, 2, model.hidden_dim)]
+    out_batched = model._prepare_memory_conditioned_features(
+        frame_idx=6,
+        is_init_cond_frame=False,
+        current_vision_feats=curr,
+        current_vision_pos_embeds=curr_pos,
+        feat_sizes=[(2, 2)],
+        output_dict=output_dict,
+        num_frames=10,
+    )
+    # Mixed frame counts -> per-object memory_attention calls (1 per object)
+    assert len(model.memory_attention.calls) == 2
+    mem0, _, _ = model.memory_attention.calls[0]
+    mem1, _, _ = model.memory_attention.calls[1]
+    # obj 0 keeps cond + all 4 valid frames [0, 2, 3, 4, 5] -> 20 tokens
+    assert mem0.shape == (20, 1, model.mem_dim)
+    assert [int(mem0[k * 4, 0, 0].item()) for k in range(5)] == [0, 20, 30, 40, 50]
+    # obj 1 has cond + prev frame [0, 5] -> 8 tokens (prev frame rule preserved)
+    assert mem1.shape == (8, 1, model.mem_dim)
+    assert [int(mem1[k * 4, 0, 0].item()) for k in range(2)] == [1, 51]
+
+    # Verify each object output matches running that object alone (B=1)
+    for b in range(2):
+        single_out_dict = {
+            k: {
+                f: {
+                    "maskmem_features": v["maskmem_features"][b : b + 1],
+                    "maskmem_pos_enc": [x[b : b + 1] for x in v["maskmem_pos_enc"]],
+                    "best_iou_score": v["best_iou_score"][b : b + 1],
+                    "object_score_logits": v["object_score_logits"][b : b + 1],
+                    "kf_score": None,
+                }
+                for f, v in d.items()
+            }
+            for k, d in output_dict.items()
+        }
+        single_model = _make_memory_dummy(num_maskmem=5, max_obj_ptrs=8)
+        out_single = single_model._prepare_memory_conditioned_features(
+            frame_idx=6,
+            is_init_cond_frame=False,
+            current_vision_feats=[curr[0][:, b : b + 1]],
+            current_vision_pos_embeds=[curr_pos[0][:, b : b + 1]],
+            feat_sizes=[(2, 2)],
+            output_dict=single_out_dict,
+            num_frames=10,
+        )
+        assert torch.allclose(out_batched[b : b + 1], out_single)
+
+
+def _make_mock_predictor(image_size=64, num_frames=8):
+    from collections import OrderedDict
+    from sam2.sam2_video_predictor import SAM2VideoPredictor
+    from sam2.utils.kalman_filter import KalmanFilter
+
+    class _MockPredictor(SAM2VideoPredictor):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.samurai_mode = True
+            self.image_size = image_size
+            self.hidden_dim = 8
+            self.mem_dim = 4
+            self.num_maskmem = 4
+            self.stable_frames_threshold = 2
+            self.stable_ious_threshold = 0.3
+            self.kf_score_weight = 0.25
+            self.memory_bank_iou_threshold = 0.5
+            self.memory_bank_obj_score_threshold = 0.0
+            self.memory_bank_kf_score_threshold = 0.0
+            self.add_all_frames_to_correct_as_cond = True
+            self.clear_non_cond_mem_around_input = False
+            self.clear_non_cond_mem_for_multi_obj = False
+            self.non_overlap_masks = False
+            self.non_overlap_masks_for_mem_enc = False
+            self.fill_hole_area = 0
+            self.kf = KalmanFilter()
+            self._reset_kf_state()
+            self.boxes_by_frame_and_obj = {}
+
+        def _get_image_feature(self, inference_state, frame_idx, batch_size):
+            return (None, None, [torch.zeros(4, batch_size, self.hidden_dim)], [torch.zeros(4, batch_size, self.hidden_dim)], [(2, 2)])
+
+        def _run_memory_encoder(self, inference_state, frame_idx, batch_size, high_res_masks, object_score_logits, is_mask_from_pts):
+            return torch.zeros(batch_size, self.mem_dim, 2, 2), [torch.zeros(batch_size, self.mem_dim, 2, 2)]
+
+        def _get_maskmem_pos_enc(self, inference_state, current_out):
+            return current_out["maskmem_pos_enc"]
+
+        def _run_single_frame_inference(
+            self, inference_state, output_dict, frame_idx, batch_size,
+            is_init_cond_frame, point_inputs, mask_inputs, reverse=False,
+            run_mem_encoder=True, prev_sam_mask_logits=None, kf_obj_inds=None,
+        ):
+            inds = list(range(batch_size)) if kf_obj_inds is None else kf_obj_inds
+            low_res = self.image_size // 4
+            if mask_inputs is not None:
+                high_res_masks = mask_inputs.float() * 20.0 - 10.0
+                low_res_masks = torch.nn.functional.interpolate(
+                    high_res_masks, size=(low_res, low_res), mode="bilinear", align_corners=False
+                )
+                best_iou = torch.ones(batch_size)
+                kf_score = torch.ones(batch_size)
+            else:
+                # Build 3 candidate masks per object and run real _select_samurai_masks
+                cand_boxes = []
+                for obj_idx in inds:
+                    box = self.boxes_by_frame_and_obj[(frame_idx, obj_idx)]
+                    cand_boxes.append([box, (0, 0, 4, 4), (0, 0, 4, 4)])
+                multimasks = torch.stack(
+                    [torch.stack([_mask(b, size=self.image_size) for b in row]) for row in cand_boxes], dim=0
+                )
+                ious = torch.tensor([[0.9, 0.1, 0.1]] * batch_size)
+                best_inds, kf_score = self._select_samurai_masks(ious, multimasks, inds)
+                high_res_masks = multimasks[torch.arange(batch_size), best_inds].unsqueeze(1)
+                low_res_masks = torch.nn.functional.interpolate(
+                    high_res_masks, size=(low_res, low_res), mode="bilinear", align_corners=False
+                )
+                best_iou = ious[torch.arange(batch_size), best_inds]
+            out = {
+                "maskmem_features": torch.zeros(batch_size, self.mem_dim, 2, 2) if run_mem_encoder else None,
+                "maskmem_pos_enc": [torch.zeros(batch_size, self.mem_dim, 2, 2)] if run_mem_encoder else None,
+                "pred_masks": low_res_masks,
+                "obj_ptr": torch.zeros(batch_size, self.hidden_dim),
+                "object_score_logits": torch.full((batch_size, 1), 10.0),
+                "best_iou_score": best_iou,
+                "kf_score": kf_score,
+            }
+            return out, low_res_masks
+
+    pred = _MockPredictor()
+    state = {
+        "num_frames": num_frames,
+        "offload_state_to_cpu": False,
+        "video_height": image_size,
+        "video_width": image_size,
+        "device": torch.device("cpu"),
+        "storage_device": torch.device("cpu"),
+        "point_inputs_per_obj": {},
+        "mask_inputs_per_obj": {},
+        "cached_features": {},
+        "constants": {},
+        "obj_id_to_idx": OrderedDict(),
+        "obj_idx_to_id": OrderedDict(),
+        "obj_ids": [],
+        "output_dict": {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}},
+        "output_dict_per_obj": {},
+        "temp_output_dict_per_obj": {},
+        "consolidated_frame_inds": {"cond_frame_outputs": set(), "non_cond_frame_outputs": set()},
+        "tracking_has_started": False,
+        "frames_already_tracked": {},
+        "kf_reinit_objs_per_frame": {},
+    }
+    return pred, state
+
+
+def test_correction_on_earlier_frame_reinitializes_only_corrected_object_kf():
+    pred, state = _make_mock_predictor(image_size=64, num_frames=7)
+    # Object 0 moves near top-left; object 1 stays near bottom-right
+    for f in range(7):
+        pred.boxes_by_frame_and_obj[(f, 0)] = (2 + 2 * f, 2 + 2 * f, 18 + 2 * f, 18 + 2 * f)
+        pred.boxes_by_frame_and_obj[(f, 1)] = (40, 40, 56, 56)
+
+    pred.add_new_points_or_box(state, frame_idx=0, obj_id=1, points=[[10, 10]], labels=[1])
+    pred.add_new_points_or_box(state, frame_idx=0, obj_id=2, points=[[48, 48]], labels=[1])
+    list(pred.propagate_in_video(state))
+    assert pred.stable_frames == [2, 2]
+    assert pred.kf_mean[0][0] > 18.0  # at frame 6 position (~22)
+    obj1_mean_before = pred.kf_mean[1].copy()
+    obj1_cov_before = pred.kf_covariance[1].copy()
+    obj1_stable_before = pred.stable_frames[1]
+
+    # Correct only object 0 on earlier frame 2 with a shifted mask
+    corrected_box = (24, 4, 40, 20)
+    pred.boxes_by_frame_and_obj[(2, 0)] = corrected_box
+    pred.add_new_points_or_box(state, frame_idx=2, obj_id=1, points=[[32, 12]], labels=[1])
+
+    # Re-propagate passing frame 2 (stop right after frame 2)
+    list(pred.propagate_in_video(state, start_frame_idx=2, max_frame_num_to_track=0))
+    assert pred.stable_frames[0] == 1
+    expected_xyah = pred.kf.xyxy_to_xyah(
+        pred._mask_to_bbox(
+            torch.nn.functional.interpolate(
+                state["output_dict"]["cond_frame_outputs"][2]["pred_masks"][0:1],
+                size=(pred.image_size, pred.image_size),
+                mode="bilinear",
+                align_corners=False,
+            )[0, 0]
+        )
+    )
+    assert np.allclose(pred.kf_mean[0][:4], expected_xyah, atol=1e-5)
+    assert np.allclose(pred.kf_mean[0][4:], 0.0, atol=1e-6)
+    # Object 1 KF state must remain untouched
+    assert pred.stable_frames[1] == obj1_stable_before
+    assert np.array_equal(pred.kf_mean[1], obj1_mean_before)
+    assert np.array_equal(pred.kf_covariance[1], obj1_cov_before)
+
+    # Also verify add_new_mask correction on earlier frame 3
+    mask_box = (4, 32, 20, 48)
+    corr_mask = (_mask(mask_box, size=64) > 0)
+    pred.add_new_mask(state, frame_idx=3, obj_id=1, mask=corr_mask)
+    list(pred.propagate_in_video(state, start_frame_idx=3, max_frame_num_to_track=0))
+    assert pred.stable_frames[0] == 1
+    assert pred.kf_mean[0][1] > 35.0  # y-center moved to ~40
+    assert pred.stable_frames[1] == obj1_stable_before
+    assert np.array_equal(pred.kf_mean[1], obj1_mean_before)

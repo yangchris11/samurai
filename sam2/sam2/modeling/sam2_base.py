@@ -270,23 +270,87 @@ class SAM2Base(torch.nn.Module):
         y_max, x_max = non_zero_indices.max(dim=0).values
         return [x_min.item(), y_min.item(), x_max.item(), y_max.item()]
 
-    def _is_valid_memory_frame(self, best_iou_score, obj_score_logits, kf_score):
-        """Whether a frame passes the SAMURAI memory-bank score thresholds.
+    def _clear_kf_slot(self, obj_idx):
+        """Clear one object's Kalman filter state without touching other slots."""
+        if self.kf_mean is not None and obj_idx < len(self.kf_mean):
+            self.kf_mean[obj_idx] = None
+            self.kf_covariance[obj_idx] = None
+            self.stable_frames[obj_idx] = 0
 
-        Scores are [B] tensors (one entry per object); a frame is kept only if every
-        object passes. For a single object this is the same check as before.
+    def _reinit_kf_state_from_mask(self, obj_idx, high_res_mask):
+        """Re-initialize one object's Kalman filter state from a [H, W] mask."""
+        self._ensure_kf_state(obj_idx)
+        bbox = self._mask_to_bbox(high_res_mask)
+        kf_mean, kf_covariance = self.kf.initiate(self.kf.xyxy_to_xyah(bbox))
+        self.kf_mean[obj_idx] = kf_mean
+        self.kf_covariance[obj_idx] = kf_covariance
+        self.stable_frames[obj_idx] = 1
+
+    def _is_valid_memory_frame(self, best_iou_score, obj_score_logits, kf_score):
+        """Per-object mask of whether a frame passes the SAMURAI memory-bank thresholds.
+
+        Returns a [B] boolean tensor on CPU (one entry per object).
         """
-        valid = torch.as_tensor(best_iou_score).reshape(-1) > self.memory_bank_iou_threshold
+        valid = (
+            torch.as_tensor(best_iou_score).detach().cpu().reshape(-1)
+            > self.memory_bank_iou_threshold
+        )
         valid = valid & (
-            torch.as_tensor(obj_score_logits).reshape(-1)
+            torch.as_tensor(obj_score_logits).detach().cpu().reshape(-1)
             > self.memory_bank_obj_score_threshold
         )
         if kf_score is not None:
             valid = valid & (
-                torch.as_tensor(kf_score).reshape(-1)
+                torch.as_tensor(kf_score).detach().cpu().reshape(-1)
                 > self.memory_bank_kf_score_threshold
             )
-        return bool(valid.all().item())
+        return valid
+
+    def _select_samurai_memory_frames(
+        self, frame_idx, batch_size, output_dict, unselected_cond_outputs
+    ):
+        """Select SAMURAI non-conditioning memory frames independently per object."""
+        max_valid = self.max_obj_ptrs_in_encoder - 1
+        valid_indices_per_obj = [[] for _ in range(batch_size)]
+        if frame_idx > 1:
+            for i in range(frame_idx - 1, 1, -1):
+                prev_out = output_dict['non_cond_frame_outputs'].get(i, None)
+                if prev_out is None:
+                    continue
+                valid_mask = self._is_valid_memory_frame(
+                    prev_out['best_iou_score'],
+                    prev_out['object_score_logits'],
+                    prev_out.get('kf_score', None),
+                )
+                all_full = True
+                for b in range(batch_size):
+                    if len(valid_indices_per_obj[b]) < max_valid:
+                        if bool(valid_mask[b].item()):
+                            valid_indices_per_obj[b].insert(0, i)
+                        if len(valid_indices_per_obj[b]) < max_valid:
+                            all_full = False
+                if all_full:
+                    break
+
+        per_obj_t_pos_and_prevs = []
+        for b in range(batch_size):
+            valid_indices = valid_indices_per_obj[b]
+            if frame_idx - 1 not in valid_indices:
+                valid_indices.append(frame_idx - 1)
+            obj_prevs = []
+            for t_pos in range(1, self.num_maskmem):
+                idx = t_pos - self.num_maskmem
+                if idx < -len(valid_indices):
+                    continue
+                out = output_dict['non_cond_frame_outputs'].get(
+                    valid_indices[idx], None
+                )
+                if out is None:
+                    out = unselected_cond_outputs.get(valid_indices[idx], None)
+                if out is not None:
+                    obj_prevs.append((t_pos, out))
+            per_obj_t_pos_and_prevs.append(obj_prevs)
+        return per_obj_t_pos_and_prevs
 
     def _remap_kf_state(self, old_idx_to_new_idx):
         """Drop removed object slots and shift the remaining Kalman filter states."""
@@ -721,6 +785,7 @@ class SAM2Base(torch.nn.Module):
 
         num_obj_ptr_tokens = 0
         tpos_sign_mul = -1 if track_in_reverse else 1
+        samurai_mixed_lengths = False
         # Step 1: condition the visual features of the current frame on previous memories
         if not is_init_cond_frame:
             # Retrieve the memories encoded with the maskmem backbone
@@ -740,32 +805,11 @@ class SAM2Base(torch.nn.Module):
             # we take (self.num_maskmem - 2) frames among every stride-th frames plus the last frame.
             stride = 1 if self.training else self.memory_temporal_stride_for_eval
 
+            per_obj_samurai_prevs = None
             if self.samurai_mode:
-                valid_indices = [] 
-                if frame_idx > 1:  # Ensure we have previous frames to evaluate
-                    for i in range(frame_idx - 1, 1, -1):  # Iterate backwards through previous frames
-                        prev_out = output_dict["non_cond_frame_outputs"].get(i, None)
-                        if prev_out is None:
-                            continue  # this frame has no predicted output (e.g. tracking did not start at frame 0)
-                        iou_score = prev_out["best_iou_score"]  # Get mask affinity score
-                        obj_score = prev_out["object_score_logits"]  # Get object score
-                        kf_score = prev_out.get("kf_score", None)  # Get motion score if available
-                        # Check if the scores meet the criteria for being a valid index
-                        if self._is_valid_memory_frame(iou_score, obj_score, kf_score):
-                            valid_indices.insert(0, i)
-                        # Check the number of valid indices
-                        if len(valid_indices) >= self.max_obj_ptrs_in_encoder - 1:  
-                            break
-                if frame_idx - 1 not in valid_indices: 
-                    valid_indices.append(frame_idx - 1)
-                for t_pos in range(1, self.num_maskmem):  # Iterate over the number of mask memories
-                    idx = t_pos - self.num_maskmem  # Calculate the index for valid indices
-                    if idx < -len(valid_indices):  # Skip if index is out of bounds
-                        continue
-                    out = output_dict["non_cond_frame_outputs"].get(valid_indices[idx], None)  # Get output for the valid index
-                    if out is None:  # If not found, check unselected outputs
-                        out = unselected_cond_outputs.get(valid_indices[idx], None)
-                    t_pos_and_prevs.append((t_pos, out))  # Append the temporal position and output to the list
+                per_obj_samurai_prevs = self._select_samurai_memory_frames(
+                    frame_idx, B, output_dict, unselected_cond_outputs
+                )
             else:
                 for t_pos in range(1, self.num_maskmem):
                     t_rel = self.num_maskmem - t_pos  # how many frames before current frame
@@ -813,6 +857,54 @@ class SAM2Base(torch.nn.Module):
                     maskmem_enc + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1]
                 )
                 to_cat_memory_pos_embed.append(maskmem_enc)
+
+            samurai_mixed_lengths = False
+            if per_obj_samurai_prevs is not None:
+                t_pos_keys = [
+                    tuple(tp for tp, _ in obj_prevs)
+                    for obj_prevs in per_obj_samurai_prevs
+                ]
+                if len(set(t_pos_keys)) == 1:
+                    for k in range(len(per_obj_samurai_prevs[0])):
+                        t_pos = per_obj_samurai_prevs[0][k][0]
+                        prevs_at_k = [per_obj_samurai_prevs[b][k][1] for b in range(B)]
+                        if all(p is prevs_at_k[0] for p in prevs_at_k):
+                            feats = prevs_at_k[0]['maskmem_features'].to(
+                                device, non_blocking=True
+                            )
+                            maskmem_enc = prevs_at_k[0]['maskmem_pos_enc'][-1].to(
+                                device
+                            )
+                        else:
+                            feats = torch.cat(
+                                [
+                                    p['maskmem_features'][b : b + 1].to(
+                                        device, non_blocking=True
+                                    )
+                                    for b, p in enumerate(prevs_at_k)
+                                ],
+                                dim=0,
+                            )
+                            maskmem_enc = torch.cat(
+                                [
+                                    (
+                                        p['maskmem_pos_enc'][-1][b : b + 1]
+                                        if p['maskmem_pos_enc'][-1].size(0) > 1
+                                        else p['maskmem_pos_enc'][-1]
+                                    ).to(device)
+                                    for b, p in enumerate(prevs_at_k)
+                                ],
+                                dim=0,
+                            )
+                        to_cat_memory.append(feats.flatten(2).permute(2, 0, 1))
+                        maskmem_enc = maskmem_enc.flatten(2).permute(2, 0, 1)
+                        maskmem_enc = (
+                            maskmem_enc
+                            + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1]
+                        )
+                        to_cat_memory_pos_embed.append(maskmem_enc)
+                else:
+                    samurai_mixed_lengths = True
 
             # Construct the list of past object pointers
             if self.use_obj_ptrs_in_encoder:
@@ -890,16 +982,64 @@ class SAM2Base(torch.nn.Module):
             to_cat_memory_pos_embed = [self.no_mem_pos_enc.expand(1, B, self.mem_dim)]
 
         # Step 2: Concatenate the memories and forward through the transformer encoder
-        memory = torch.cat(to_cat_memory, dim=0)
-        memory_pos_embed = torch.cat(to_cat_memory_pos_embed, dim=0)
+        if not is_init_cond_frame and samurai_mixed_lengths:
+            has_obj_ptrs = num_obj_ptr_tokens > 0
+            shared_cond_mem = to_cat_memory[:-1] if has_obj_ptrs else to_cat_memory
+            shared_cond_pos = (
+                to_cat_memory_pos_embed[:-1]
+                if has_obj_ptrs
+                else to_cat_memory_pos_embed
+            )
+            obj_ptrs_mem = to_cat_memory[-1] if has_obj_ptrs else None
+            obj_ptrs_pos = to_cat_memory_pos_embed[-1] if has_obj_ptrs else None
 
-        pix_feat_with_mem = self.memory_attention(
-            curr=current_vision_feats,
-            curr_pos=current_vision_pos_embeds,
-            memory=memory,
-            memory_pos=memory_pos_embed,
-            num_obj_ptr_tokens=num_obj_ptr_tokens,
-        )
+            pix_feats_per_obj = []
+            for b in range(B):
+                obj_mem = [m[:, b : b + 1] for m in shared_cond_mem]
+                obj_pos = [p[:, b : b + 1] for p in shared_cond_pos]
+                for t_pos, prev in per_obj_samurai_prevs[b]:
+                    feats_b = prev['maskmem_features'][b : b + 1].to(
+                        device, non_blocking=True
+                    )
+                    obj_mem.append(feats_b.flatten(2).permute(2, 0, 1))
+                    enc = prev['maskmem_pos_enc'][-1]
+                    enc_b = (enc[b : b + 1] if enc.size(0) > 1 else enc).to(device)
+                    enc_b = enc_b.flatten(2).permute(2, 0, 1)
+                    enc_b = enc_b + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1]
+                    obj_pos.append(enc_b)
+                if obj_ptrs_mem is not None:
+                    obj_mem.append(obj_ptrs_mem[:, b : b + 1])
+                    obj_pos.append(obj_ptrs_pos[:, b : b + 1])
+                curr_b = (
+                    [x[:, b : b + 1] for x in current_vision_feats]
+                    if isinstance(current_vision_feats, list)
+                    else current_vision_feats[:, b : b + 1]
+                )
+                curr_pos_b = (
+                    [x[:, b : b + 1] for x in current_vision_pos_embeds]
+                    if isinstance(current_vision_pos_embeds, list)
+                    else current_vision_pos_embeds[:, b : b + 1]
+                )
+                pix_b = self.memory_attention(
+                    curr=curr_b,
+                    curr_pos=curr_pos_b,
+                    memory=torch.cat(obj_mem, dim=0),
+                    memory_pos=torch.cat(obj_pos, dim=0),
+                    num_obj_ptr_tokens=num_obj_ptr_tokens,
+                )
+                pix_feats_per_obj.append(pix_b)
+            pix_feat_with_mem = torch.cat(pix_feats_per_obj, dim=1)
+        else:
+            memory = torch.cat(to_cat_memory, dim=0)
+            memory_pos_embed = torch.cat(to_cat_memory_pos_embed, dim=0)
+
+            pix_feat_with_mem = self.memory_attention(
+                curr=current_vision_feats,
+                curr_pos=current_vision_pos_embeds,
+                memory=memory,
+                memory_pos=memory_pos_embed,
+                num_obj_ptr_tokens=num_obj_ptr_tokens,
+            )
         # reshape the output (HW)BC => BCHW
         pix_feat_with_mem = pix_feat_with_mem.permute(1, 2, 0).view(B, C, H, W)
         return pix_feat_with_mem

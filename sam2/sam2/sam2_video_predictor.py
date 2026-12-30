@@ -106,6 +106,9 @@ class SAM2VideoPredictor(SAM2Base):
         # metadata for each tracking frame (e.g. which direction it's tracked)
         inference_state["tracking_has_started"] = False
         inference_state["frames_already_tracked"] = {}
+        # Objects whose KF state should be re-initialized when propagation next passes
+        # a corrected frame: {frame_idx: set(obj_idx)}
+        inference_state["kf_reinit_objs_per_frame"] = {}
         # Each video starts with a fresh Kalman filter state (SAMURAI mode)
         self._reset_kf_state()
         # Warm up the visual backbone and cache the image feature on frame 0
@@ -282,6 +285,11 @@ class SAM2VideoPredictor(SAM2Base):
             prev_sam_mask_logits = prev_out["pred_masks"].to(device, non_blocking=True)
             # Clamp the scale of prev_sam_mask_logits to avoid rare numerical issues.
             prev_sam_mask_logits = torch.clamp(prev_sam_mask_logits, -32.0, 32.0)
+        if not is_init_cond_frame and self.samurai_mode:
+            self._clear_kf_slot(obj_idx)
+            inference_state["kf_reinit_objs_per_frame"].setdefault(
+                frame_idx, set()
+            ).add(obj_idx)
         current_out, _ = self._run_single_frame_inference(
             inference_state=inference_state,
             output_dict=obj_output_dict,  # run on the slice of a single object
@@ -372,6 +380,11 @@ class SAM2VideoPredictor(SAM2Base):
         is_cond = is_init_cond_frame or self.add_all_frames_to_correct_as_cond
         storage_key = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
 
+        if not is_init_cond_frame and self.samurai_mode:
+            self._clear_kf_slot(obj_idx)
+            inference_state["kf_reinit_objs_per_frame"].setdefault(
+                frame_idx, set()
+            ).add(obj_idx)
         current_out, _ = self._run_single_frame_inference(
             inference_state=inference_state,
             output_dict=obj_output_dict,  # run on the slice of a single object
@@ -737,10 +750,16 @@ class SAM2VideoPredictor(SAM2Base):
                 if clear_non_cond_mem:
                     # clear non-conditioning memory of the surrounding frames
                     self._clear_non_cond_mem_around_input(inference_state, frame_idx)
+                self._maybe_reinit_kf_on_corrected_frame(
+                    inference_state, frame_idx, pred_masks
+                )
             elif frame_idx in consolidated_frame_inds["non_cond_frame_outputs"]:
                 storage_key = "non_cond_frame_outputs"
                 current_out = output_dict[storage_key][frame_idx]
                 pred_masks = current_out["pred_masks"]
+                self._maybe_reinit_kf_on_corrected_frame(
+                    inference_state, frame_idx, pred_masks
+                )
             else:
                 storage_key = "non_cond_frame_outputs"
                 current_out, pred_masks = self._run_single_frame_inference(
@@ -769,6 +788,27 @@ class SAM2VideoPredictor(SAM2Base):
                 inference_state, pred_masks
             )
             yield frame_idx, obj_ids, video_res_masks
+
+    def _maybe_reinit_kf_on_corrected_frame(
+        self, inference_state, frame_idx, pred_masks
+    ):
+        """Re-initialize KF states only for objects corrected on frame_idx."""
+        if not self.samurai_mode:
+            return
+        reinit_objs = inference_state["kf_reinit_objs_per_frame"].pop(frame_idx, None)
+        if not reinit_objs:
+            return
+        device = inference_state["device"]
+        high_res_masks = torch.nn.functional.interpolate(
+            pred_masks.to(device, non_blocking=True),
+            size=(self.image_size, self.image_size),
+            mode="bilinear",
+            align_corners=False,
+        )
+        if self.non_overlap_masks_for_mem_enc:
+            high_res_masks = self._apply_non_overlapping_constraints(high_res_masks)
+        for obj_idx in sorted(reinit_objs):
+            self._reinit_kf_state_from_mask(obj_idx, high_res_masks[obj_idx, 0])
 
     def _add_output_per_object(
         self, inference_state, frame_idx, current_out, storage_key
@@ -819,6 +859,11 @@ class SAM2VideoPredictor(SAM2Base):
         temp_output_dict_per_obj = inference_state["temp_output_dict_per_obj"]
         temp_output_dict_per_obj[obj_idx]["cond_frame_outputs"].pop(frame_idx, None)
         temp_output_dict_per_obj[obj_idx]["non_cond_frame_outputs"].pop(frame_idx, None)
+        reinit_objs = inference_state["kf_reinit_objs_per_frame"].get(frame_idx)
+        if reinit_objs is not None:
+            reinit_objs.discard(obj_idx)
+            if not reinit_objs:
+                inference_state["kf_reinit_objs_per_frame"].pop(frame_idx, None)
 
         # Check and see if there are still any inputs left on this frame
         batch_size = self._get_obj_num(inference_state)
@@ -907,6 +952,7 @@ class SAM2VideoPredictor(SAM2Base):
         inference_state["consolidated_frame_inds"]["non_cond_frame_outputs"].clear()
         inference_state["tracking_has_started"] = False
         inference_state["frames_already_tracked"].clear()
+        inference_state["kf_reinit_objs_per_frame"].clear()
         self._reset_kf_state()
 
     def _get_image_feature(self, inference_state, frame_idx, batch_size):
@@ -1146,6 +1192,14 @@ class SAM2VideoPredictor(SAM2Base):
         _map_keys(inference_state["output_dict_per_obj"])
         _map_keys(inference_state["temp_output_dict_per_obj"])
         self._remap_kf_state(old_idx_to_new_idx)
+        remapped_reinit = {}
+        for f_idx, obj_set in inference_state["kf_reinit_objs_per_frame"].items():
+            new_set = {
+                old_idx_to_new_idx[o] for o in obj_set if o in old_idx_to_new_idx
+            }
+            if new_set:
+                remapped_reinit[f_idx] = new_set
+        inference_state["kf_reinit_objs_per_frame"] = remapped_reinit
 
         # Step 3: For packed tensor storage, we index the remaining ids and rebuild the per-object slices.
         def _slice_state(output_dict, storage_key):
